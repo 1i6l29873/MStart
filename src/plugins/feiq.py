@@ -93,6 +93,7 @@ PROFILE_FILE = CONFIG_DIR / "feiq_profile.json"
 VOICE_DIR = CONFIG_DIR / "feiq_voice"
 RECV_DIR = CONFIG_DIR / "feiq_recv"
 HIDDEN_FILE = CONFIG_DIR / "feiq_hidden.json"
+BLOCKED_FILE = CONFIG_DIR / "feiq_blocked.json"
 
 IPMSG_PORT = 2425
 IPMSG_SENDMSG = 0x00000020
@@ -213,6 +214,32 @@ def save_hidden(items: set[str]) -> None:
         CONFIG_DIR.mkdir(parents=True, exist_ok=True)
         HIDDEN_FILE.write_text(
             json.dumps(sorted(items), ensure_ascii=False, indent=2),
+            encoding="utf-8")
+    except OSError:
+        pass
+
+
+def load_blocked() -> dict:
+    """被彻底删除的联系人：按 IP 和主机名双份记录。
+
+    飞秋同一台机器可能同时挂多个网卡（192.168.0.x / 192.168.1.x），
+    也会在重启后换 IP，所以只记 IP 拦不住，必须连名字一起记。
+    """
+    try:
+        data = json.loads(BLOCKED_FILE.read_text(encoding="utf-8"))
+        return {"ips": {str(x).strip() for x in data.get("ips") or [] if str(x).strip()},
+                "names": {str(x).strip() for x in data.get("names") or [] if str(x).strip()}}
+    except Exception:
+        return {"ips": set(), "names": set()}
+
+
+def save_blocked(data: dict) -> None:
+    try:
+        CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+        BLOCKED_FILE.write_text(
+            json.dumps({"ips": sorted(data.get("ips") or []),
+                        "names": sorted(data.get("names") or [])},
+                       ensure_ascii=False, indent=2),
             encoding="utf-8")
     except OSError:
         pass
@@ -848,6 +875,7 @@ class FeiQApp:
         self.pending_tokens: dict[str, dict] = {}
         self.shown_images: set[str] = set()
         self.hidden: set[str] = load_hidden()
+        self.blocked: dict = load_blocked()
         self.merged_count = 0
 
         self.root = tk.Tk()
@@ -1061,6 +1089,11 @@ class FeiQApp:
     def _load_contacts(self):
         running = feiq_pid() is not None
         for c in feiq_contacts():
+            ip = (c.get("ip") or "").strip()
+            name = (c.get("name") or "").strip()
+            if ip and (ip in self.blocked["ips"] or
+                       (name and name in self.blocked["names"])):
+                continue
             key = c.get("mac") or c["ip"] or c["name"]
             c["key"] = key
             if key == "feiq-local":
@@ -1073,6 +1106,12 @@ class FeiQApp:
         self.events.put(("contact", info))
 
     def _handle_contact(self, info):
+        ip = (info.get("ip") or "").strip()
+        name = (info.get("name") or "").strip()
+        # 已删除的联系人：广播收到也直接丢弃，不进列表、不占内存
+        if ip and (ip in self.blocked["ips"] or
+                   (name and name in self.blocked["names"])):
+            return
         key = info.get("mac") or info["ip"]
         old = self.contacts.get(key) or {}
         old.update(info)
@@ -1122,7 +1161,12 @@ class FeiQApp:
             ip = (c.get("ip") or "").strip()
             if not ip:
                 continue
+            name = (c.get("name") or "").strip()
+            # 删掉的联系人：IP 或主机名任一命中都不再显示，
+            # 这样重启软件、重新广播、对方换 IP 都不会复活。
             if ip in self.hidden:
+                continue
+            if ip in self.blocked["ips"] or (name and name in self.blocked["names"]):
                 continue
             old = merged.get(ip)
             if old is None:
@@ -1206,6 +1250,11 @@ class FeiQApp:
         m.add_command(label="恢复已隐藏的联系人（%d）" % len(self.hidden),
                       state="normal" if self.hidden else "disabled",
                       command=self._unhide_all)
+        m.add_command(label="恢复已删除的联系人（%d）" % (
+                          len(self.blocked["ips"]) + len(self.blocked["names"])),
+                      state="normal" if (self.blocked["ips"] or self.blocked["names"])
+                      else "disabled",
+                      command=self._unblock_all)
         m.add_separator()
         m.add_command(label="刷新联系人", command=self.refresh_contacts)
         m.add_command(label="接管接收（关闭飞秋）", command=self.takeover)
@@ -1239,23 +1288,38 @@ class FeiQApp:
         self._append_sys("已隐藏 %s（%s）。右键菜单可一键恢复。" % (name, ip))
 
     def _delete_current(self):
-        """彻底删除联系人：清联系人条目、清聊天记录、清收到的文件。
+        """彻底删除联系人：清条目、清聊天记录、清收到的文件，并永久拉黑。
 
-        与「隐藏」的区别：隐藏只是本列表不显示，记录仍在；删除是不可恢复的。
-        删除后把 IP 记进 hidden，避免下一次广播又冒出来。
+        与「隐藏」的区别：隐藏只是本列表不显示，重启软件会回来；
+        删除会把 IP 和主机名写进 feiq_blocked.json，重启、刷新、重新广播、
+        对方换网段都会被拦住。
         """
         if not self.current or not self.current.get("ip"):
             return
         ip = self.current["ip"]
         name = self.current["name"]
-        recs = self.history.history(ip)
+        # 同一台机器可能同时有多个网卡 IP，靠名字把兄弟条目一起收进来
+        targets = {ip}
+        for c in self.contacts.values():
+            cip = (c.get("ip") or "").strip()
+            cname = (c.get("name") or "").strip()
+            if cip and (cip == ip or (name and cname == name)):
+                targets.add(cip)
+        recs = []
+        for t in targets:
+            recs.extend(self.history.history(t))
+        extra = ""
+        if len(targets) > 1:
+            extra = "\n· 该机器的其他 %d 个网卡地址（%s）" % (
+                len(targets) - 1, "、".join(sorted(targets - {ip})))
         if not messagebox.askyesno(
                 APP_NAME,
                 "删除联系人「%s」（%s）？\n\n"
                 "将同时清除：\n"
                 "· 该联系人的 %d 条聊天记录\n"
-                "· 收到的图片和文件\n\n"
-                "删除后不会因刷新或广播再次出现，此操作不可恢复。" % (name, ip, len(recs)),
+                "· 收到的图片和文件%s\n\n"
+                "删除后重启软件、重新广播都不会再出现，此操作不可恢复。" % (
+                    name, ip, len(recs), extra),
                 parent=self.root, icon="warning"):
             return
         # 先删收到的文件，再删数据库记录
@@ -1269,20 +1333,43 @@ class FeiQApp:
                         removed += 1
                 except OSError:
                     pass
-        n = self.history.delete_peer(ip)
+        n = 0
+        for t in targets:
+            n += self.history.delete_peer(t)
         for k in [k for k, c in self.contacts.items()
-                  if (c.get("ip") or "").strip() == ip]:
+                  if (c.get("ip") or "").strip() in targets]:
             self.contacts.pop(k, None)
-        self.hidden.add(ip)
+        # 永久黑名单：IP + 主机名双份，广播再遇到直接丢弃
+        self.blocked["ips"].update(targets)
+        if name:
+            self.blocked["names"].add(name)
+        save_blocked(self.blocked)
+        self.hidden.discard(ip)
         save_hidden(self.hidden)
         self.current = None
         self.chat.configure(state="normal")
         self.chat.delete("1.0", "end")
         self.chat.configure(state="disabled")
         self._fill_tree()
-        self._append_sys("已删除联系人 %s（%s）：%d 条聊天记录%s。" % (
+        self._append_sys("已删除联系人 %s（%s）：%d 条聊天记录%s，已加入黑名单。" % (
             name, ip, n,
             "，%d 个文件" % removed if removed else ""))
+
+    def _unblock_all(self):
+        n = len(self.blocked["ips"]) + len(self.blocked["names"])
+        if not n:
+            return
+        if not messagebox.askyesno(
+                APP_NAME,
+                "恢复全部已删除的联系人？\n\n共 %d 条黑名单记录，恢复后这些联系人"
+                "会在下次刷新或广播时重新出现。" % n,
+                parent=self.root, icon="question"):
+            return
+        self.blocked["ips"].clear()
+        self.blocked["names"].clear()
+        save_blocked(self.blocked)
+        self.refresh_contacts()
+        self._append_sys("已清空黑名单，联系人会在广播中重新出现。")
 
     def _unhide_all(self):
         n = len(self.hidden)
