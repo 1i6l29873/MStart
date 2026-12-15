@@ -314,8 +314,8 @@ DEFAULT = {
         "hotkey": "",
         "minimize": False,
         "note": "",
-        "prov": "吉林省",
-        "city": "吉林",
+        "prov": "北京市",
+        "city": "北京",
         "alert_rain_snow": True,
     },
     # 原版 RunTimes/RunCount：累计启动次数 / 累计点击次数

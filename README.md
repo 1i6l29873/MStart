@@ -4,7 +4,7 @@
 
 纯绿色单文件：不需要安装、不需要运行库，双击即用。
 
-**[下载 VStartClone v1.0.0](https://github.com/1i6l29873/VStart-Clone/releases/latest)** · 45.35 MB 压缩包，解压后双击 `VStartClone.exe`，建议与 `Plugins\`、`Skin\` 放在同一层。
+**[下载 VStartClone v1.0.0](https://github.com/1i6l29873/VStart-Clone/releases/latest)** · 36.25 MB 压缩包，解压后双击 `VStartClone.exe`，建议与 `Plugins\`、`Skin\` 放在同一层。
 
 ---
 
