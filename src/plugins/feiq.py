@@ -293,6 +293,13 @@ class History:
                 "select ts,direction,kind,text,path from msg where peer_ip=?"
                 " order by id", (peer_ip,)))
 
+    def delete_peer(self, peer_ip: str) -> int:
+        """删除与某个 IP 的全部聊天记录，返回删除条数。"""
+        with self.lock:
+            cur = self.db.execute("delete from msg where peer_ip=?", (peer_ip,))
+            self.db.commit()
+            return cur.rowcount or 0
+
     def all(self, keyword: str = "") -> list[tuple]:
         with self.lock:
             if keyword:
@@ -1195,6 +1202,7 @@ class FeiQApp:
                       command=lambda: self.show_history(peer.get("ip", "") if peer else ""))
         m.add_separator()
         m.add_command(label="隐藏该联系人", state=state, command=self._hide_current)
+        m.add_command(label="删除该联系人…", state=state, command=self._delete_current)
         m.add_command(label="恢复已隐藏的联系人（%d）" % len(self.hidden),
                       state="normal" if self.hidden else "disabled",
                       command=self._unhide_all)
@@ -1229,6 +1237,52 @@ class FeiQApp:
         self.current = None
         self._fill_tree()
         self._append_sys("已隐藏 %s（%s）。右键菜单可一键恢复。" % (name, ip))
+
+    def _delete_current(self):
+        """彻底删除联系人：清联系人条目、清聊天记录、清收到的文件。
+
+        与「隐藏」的区别：隐藏只是本列表不显示，记录仍在；删除是不可恢复的。
+        删除后把 IP 记进 hidden，避免下一次广播又冒出来。
+        """
+        if not self.current or not self.current.get("ip"):
+            return
+        ip = self.current["ip"]
+        name = self.current["name"]
+        recs = self.history.history(ip)
+        if not messagebox.askyesno(
+                APP_NAME,
+                "删除联系人「%s」（%s）？\n\n"
+                "将同时清除：\n"
+                "· 该联系人的 %d 条聊天记录\n"
+                "· 收到的图片和文件\n\n"
+                "删除后不会因刷新或广播再次出现，此操作不可恢复。" % (name, ip, len(recs)),
+                parent=self.root, icon="warning"):
+            return
+        # 先删收到的文件，再删数据库记录
+        removed = 0
+        for _ts, _dir, kind, _text, path in recs:
+            if kind in ("image", "file", "voice") and path:
+                p = Path(path)
+                try:
+                    if p.exists() and RECV_DIR in p.parents:
+                        p.unlink()
+                        removed += 1
+                except OSError:
+                    pass
+        n = self.history.delete_peer(ip)
+        for k in [k for k, c in self.contacts.items()
+                  if (c.get("ip") or "").strip() == ip]:
+            self.contacts.pop(k, None)
+        self.hidden.add(ip)
+        save_hidden(self.hidden)
+        self.current = None
+        self.chat.configure(state="normal")
+        self.chat.delete("1.0", "end")
+        self.chat.configure(state="disabled")
+        self._fill_tree()
+        self._append_sys("已删除联系人 %s（%s）：%d 条聊天记录%s。" % (
+            name, ip, n,
+            "，%d 个文件" % removed if removed else ""))
 
     def _unhide_all(self):
         n = len(self.hidden)
