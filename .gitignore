@@ -1,0 +1,32 @@
+# ---- 运行时/构建产物 ----
+.venv/
+py310libs/
+build/
+dist/
+__pycache__/
+*.pyc
+
+# ---- 用户数据与日志（含密钥，绝不入库）----
+config/
+*.log
+
+# ---- 手工快照与参考副本（已由 git 取代）----
+_backup/
+_ref/
+_ref_skinbak/
+_src_locked/
+BackUp/
+src/**/*.bak
+src/**/*.bak2
+src/**/*.bak_dedupe
+src/**/*.orig
+
+# ---- 调试草稿（473MB，已移出项目根 → F:\VStart-Clone-Scratch\analysis）----
+# 保留此条以防将来又被生成在项目内
+analysis/
+
+# ---- 插件运行数据（收集面板等，含用户内容，绝不入库）----
+Plugins/*/Data/
+
+# ---- 本地备份（含用户内容，绝不入库）----
+_userdata_backup/
