@@ -2813,6 +2813,7 @@ class InfoPanel(tk.Toplevel):
 # ---------- 新闻源 ----------
 NEWS_SOURCES = [
     {"name": "要闻", "lid": "2509"},
+    {"name": "AI 前沿", "kind": "ai"},
     {"name": "国内", "lid": "2510"},
     {"name": "国际", "lid": "2511"},
     {"name": "社会", "lid": "2512"},
@@ -2840,7 +2841,7 @@ NEWS_SOURCES = [
     {"name": "MIT 科技评论（外网）", "url": "https://www.technologyreview.com/feed/",
      "builtin": True},
 ]
-NEWS_DEFAULT = ["要闻", "微博热搜", "抖音热搜", "GitHub 热门", "地方新闻"]
+NEWS_DEFAULT = ["要闻", "AI 前沿", "微博热搜", "抖音热搜", "GitHub 热门", "地方新闻"]
 
 LOCAL_REGIONS = [
     "吉林", "北京", "天津", "上海", "重庆", "河北", "山西", "陕西", "内蒙古", "辽宁",
@@ -2873,7 +2874,13 @@ def _effective_sources(spec: dict) -> list:
     for s in NEWS_SOURCES:
         if s["name"] in NEWS_DEFAULT and s["name"] not in have and s["name"] not in skip:
             srcs.append(dict(s))
-    return srcs
+    # 补进来的源按内置顺序排：直接 append 会让新加的「AI 前沿」沉到最后一个，
+    # 排在「地方新闻」后面，用户根本翻不到。
+    order = {s["name"]: i for i, s in enumerate(NEWS_SOURCES)}
+    builtin = sorted([x for x in srcs if x.get("name") in order],
+                     key=lambda x: order[x["name"]])
+    custom = [x for x in srcs if x.get("name") not in order]
+    return builtin + custom
 
 
 def _weibo_hot() -> list:
@@ -3085,6 +3092,148 @@ def _rss_news(url: str, num: int = 20) -> list:
             out.append((title, link))
         if len(out) >= num:
             break
+    return out
+
+
+# ---------- AI 资讯 ----------
+# 「AI 前沿」不是一个站点，而是多家源合并：中文看动态，外网看新模型，
+# Hugging Face 专门盯开源权重。
+AI_FEEDS = [
+    {"name": "量子位", "url": "https://www.qbitai.com/feed", "pure": True},
+    {"name": "IT之家", "url": "https://www.ithome.com/rss/", "pure": False},
+    {"name": "雷峰网", "url": "https://www.leiphone.com/feed", "pure": False},
+    {"name": "Hugging Face", "url": "https://huggingface.co/blog/feed.xml", "pure": True},
+    {"name": "OpenAI News", "url": "https://openai.com/news/rss.xml", "pure": True},
+    {"name": "Google AI", "url": "https://blog.google/technology/ai/rss/", "pure": True},
+    {"name": "The Decoder", "url": "https://the-decoder.com/feed/", "pure": True},
+    {"name": "Simon Willison", "url": "https://simonwillison.net/atom/everything/",
+     "pure": False},
+]
+
+# Simon Willison 的 all-in-one feed 混着包版本发布，"datasette-x 0.1a0" 这种不是新闻
+_VER_TAIL_RE = re.compile(r"\b\d+\.\d+(?:[a-z]\d*)?\s*$", re.I)
+
+
+def _looks_like_release(title: str) -> bool:
+    return bool(_VER_TAIL_RE.search(title or ""))
+
+# 英文缩写要卡词边界，否则 "said"、"email" 会被当成 AI
+_AI_EN_RE = re.compile(
+    r"\b(ai|llm|gpt|chatgpt|claude|gemini|llama|qwen|glm|sora|midjourney|openai|"
+    r"anthropic|agent|agents|hugging\s*face|transformer|diffusion|mistral|deepseek)\b",
+    re.I)
+_AI_CN_WORDS = (
+    "人工智能", "大模型", "大语言模型", "语言模型", "开源模型", "模型开源", "推理模型",
+    "多模态", "文生图", "文生视频", "智能体", "机器学习", "深度学习", "神经网络",
+    "算力", "英伟达", "具身智能", "自动驾驶", "通义", "文心", "混元", "豆包",
+    "智谱", "深度求索", "月之暗面", "百川", "零一万物",
+)
+
+
+def _is_ai_title(title: str) -> bool:
+    """综合源里的标题：像不像 AI 新闻。"""
+    if not title:
+        return False
+    if _AI_EN_RE.search(title):
+        return True
+    low = title.lower()
+    return any(w in low for w in _AI_CN_WORDS)
+
+
+def _feed_time(text: str) -> float:
+    """RSS 的 RFC822 和 Atom 的 ISO8601 都要能认，认不出就当 0。"""
+    t = (text or "").strip()
+    if not t:
+        return 0.0
+    try:
+        from email.utils import parsedate_to_datetime
+        return parsedate_to_datetime(t).timestamp()
+    except Exception:
+        pass
+    try:
+        import datetime as _dt
+        return _dt.datetime.fromisoformat(t.replace("Z", "+00:00")).timestamp()
+    except Exception:
+        return 0.0
+
+
+def _feed_items(url: str, num: int = 10, timeout: int = 5) -> list:
+    """读一条 RSS/Atom，返回 (标题, 链接, 时间戳)，保持原顺序。"""
+    import xml.etree.ElementTree as ET
+    raw = _http_get(url, timeout=timeout)
+    root = ET.fromstring(raw)
+    out = []
+    for node in root.iter():
+        if node.tag.split("}")[-1].lower() not in ("item", "entry"):
+            continue
+        title, link, when = "", "", ""
+        for ch in node:
+            ctag = ch.tag.split("}")[-1].lower()
+            if ctag == "title":
+                title = (ch.text or "").strip()
+            elif ctag == "link":
+                link = (ch.text or "").strip() or (ch.get("href") or "")
+            elif ctag in ("pubdate", "published", "updated", "date"):
+                when = (ch.text or "").strip()
+        if title:
+            out.append((title, link, _feed_time(when)))
+        if len(out) >= num:
+            break
+    return out
+
+
+def _ai_news(num: int = 20) -> list:
+    """多家 AI 源并发抓取，交错合并。
+
+    不做「纯按时间」排序：外网源的时间比国内源快几个小时，直接排会让
+    量子位、雷峰网整段沉底，榜单变成一堆英文标题。改成各源先取最新一条
+    轮流上，前 8 条一定是 8 家各一条，往下才是第二条。
+    """
+    from concurrent.futures import ThreadPoolExecutor, wait as _wait
+
+    def grab(feed):
+        try:
+            return feed, _feed_items(feed["url"], 5, timeout=5)
+        except Exception:                          # noqa: BLE001
+            return feed, []
+
+    ex = ThreadPoolExecutor(max_workers=len(AI_FEEDS))
+    futs = [ex.submit(grab, f) for f in AI_FEEDS]
+    done, _pending = _wait(futs, timeout=6)
+    got = {}
+    for fu in done:
+        try:
+            feed, items = fu.result(timeout=0)
+        except Exception:                          # noqa: BLE001
+            continue
+        keep = []
+        for title, link, ts in items:
+            if not title or _looks_like_release(title):
+                continue
+            # 综合科技站的整站 feed 必须过滤，纯 AI 源全收
+            if not feed.get("pure") and not _is_ai_title(title):
+                continue
+            keep.append((ts, title, link))
+        keep.sort(key=lambda x: x[0] or 0, reverse=True)
+        got[feed["name"]] = keep
+    ex.shutdown(wait=False, cancel_futures=True)
+    if not got:
+        raise RuntimeError("AI 源没有返回内容")
+
+    buckets = [got[f["name"]] for f in AI_FEEDS if got.get(f["name"])]
+    out, seen = [], set()
+    for row in range(5):
+        for b in buckets:
+            if row >= len(b):
+                continue
+            _ts, title, link = b[row]
+            key = re.sub(r"\W+", "", title.lower())[:24]
+            if not key or key in seen:
+                continue
+            seen.add(key)
+            out.append((title, link))
+            if len(out) >= num:
+                return out
     return out
 
 
@@ -3415,6 +3564,8 @@ class NewsPanel(InfoPanel):
                 return _douyin_hot()
             if kind == "github":
                 return _github_hot()
+            if kind == "ai":
+                return _ai_news()
             if kind == "local":
                 return _local_news(str(s.get("region") or "北京"))
             return _sina_news(str(s.get("lid") or "2509"))
